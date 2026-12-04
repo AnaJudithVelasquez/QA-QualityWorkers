@@ -1,0 +1,80 @@
+
+name: CI - CampoClaro
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - chore/configuracion-ci-cd
+
+  pull_request:
+    branches:
+      - main
+      - develop
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas-unitarias:
+    name: Pruebas unitarias
+    runs-on: ubuntu-24.04
+
+    defaults:
+      run:
+        working-directory: QA-QualityWorkers
+
+    steps:
+      - name: Descargar repositorio de pruebas
+        uses: actions/checkout@v4
+        with:
+          path: QA-QualityWorkers
+          persist-credentials: false
+
+      - name: Descargar código original de CampoClaro
+        uses: actions/checkout@v4
+        with:
+          repository: cghidalgos/vaky
+          ref: 7f4f3cc68c7ba67f037f797fd5fd1d28ae2a6669
+          path: vaky
+          persist-credentials: false
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r ../vaky/backend/requirements.txt
+          python -m pip install -r requirements-test.txt
+          python -m pip check
+
+      - name: Preparar directorio de resultados
+        run: mkdir -p test-results/unit
+
+      - name: Ejecutar pruebas unitarias y cobertura
+        env:
+          CAMPOCLARO_ROOT: ${{ github.workspace }}/vaky
+        run: |
+          python -m pytest tests/unit \
+            --junitxml=test-results/unit/resultados-ci.xml \
+            --cov=app.main \
+            --cov=app.risk \
+            --cov-branch \
+            --cov-report=term-missing \
+            --cov-report=xml:test-results/unit/coverage-ci.xml \
+            --cov-report=html:test-results/unit/coverage-ci
+
+      - name: Almacenar resultados de pruebas unitarias
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-pruebas-unitarias
+          path: QA-QualityWorkers/test-results/unit/
+          if-no-files-found: warn
+          retention-days: 30
