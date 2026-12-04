@@ -29,13 +29,13 @@ jobs:
 
     steps:
       - name: Descargar repositorio de pruebas
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: QA-QualityWorkers
           persist-credentials: false
 
       - name: Descargar código original de CampoClaro
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: cghidalgos/vaky
           ref: 7f4f3cc68c7ba67f037f797fd5fd1d28ae2a6669
@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: Configurar Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -72,9 +72,117 @@ jobs:
 
       - name: Almacenar resultados de pruebas unitarias
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: resultados-pruebas-unitarias
           path: QA-QualityWorkers/test-results/unit/
           if-no-files-found: warn
           retention-days: 30
+
+  pruebas-funcionales:
+    name: Pruebas funcionales
+    needs: pruebas-unitarias
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: QA-QualityWorkers
+
+    env:
+      FRONTEND_URL: http://localhost:3001
+
+    steps:
+      - name: Descargar repositorio de pruebas
+        uses: actions/checkout@v5
+        with:
+          path: QA-QualityWorkers
+          persist-credentials: false
+
+      - name: Descargar código original de CampoClaro
+        uses: actions/checkout@v5
+        with:
+          repository: cghidalgos/vaky
+          ref: 7f4f3cc68c7ba67f037f797fd5fd1d28ae2a6669
+          path: vaky
+          persist-credentials: false
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Instalar dependencias de pruebas funcionales
+        run: npm ci
+
+      - name: Instalar Chromium y dependencias del navegador
+        run: npx playwright install --with-deps chromium
+
+      - name: Verificar configuración de TypeScript
+        run: npx tsc --noEmit
+
+      - name: Verificar Docker y Docker Compose
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Construir e iniciar el entorno de pruebas
+        run: |
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml up -d --build
+
+      - name: Verificar disponibilidad del backend
+        run: |
+          curl --fail --silent --show-error \
+            --retry 30 --retry-delay 5 \
+            --retry-all-errors --max-time 10 \
+            http://127.0.0.1:8002/api/health
+
+      - name: Verificar disponibilidad del frontend
+        run: |
+          curl --fail --silent --show-error \
+            --retry 30 --retry-delay 5 \
+            --retry-all-errors --max-time 60 \
+            http://localhost:3001/ \
+            --output /dev/null
+
+      - name: Restablecer base de datos de pruebas
+        run: |
+          docker exec -w /app campoclaro-qa-backend \
+            python /app/reset-test-db.py
+
+      - name: Verificar casos de pruebas funcionales
+        run: npx playwright test --list
+
+      - name: Ejecutar pruebas funcionales
+        run: npm run test:functional
+
+      - name: Registrar estado y logs de los contenedores
+        if: always()
+        run: |
+          mkdir -p test-results/functional
+
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml ps
+
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml logs --no-color \
+            > test-results/functional/docker-compose.log
+
+      - name: Almacenar resultados de pruebas funcionales
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: resultados-pruebas-funcionales
+          path: |
+            QA-QualityWorkers/playwright-report/
+            QA-QualityWorkers/test-results/functional/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Finalizar entorno temporal de pruebas
+        if: always()
+        run: |
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml down --volumes
