@@ -1,0 +1,160 @@
+
+name: CD - CampoClaro
+
+on:
+  workflow_run:
+    workflows:
+      - CI - CampoClaro
+    types:
+      - completed
+    branches:
+      - main
+      - develop
+
+permissions:
+  contents: read
+
+jobs:
+  despliegue-pruebas:
+    name: Despliegue automático en entorno de pruebas
+
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: QA-QualityWorkers
+
+    steps:
+      - name: Descargar repositorio de pruebas
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          path: QA-QualityWorkers
+          persist-credentials: false
+
+      - name: Descargar código original de CampoClaro
+        uses: actions/checkout@v5
+        with:
+          repository: cghidalgos/vaky
+          ref: 7f4f3cc68c7ba67f037f797fd5fd1d28ae2a6669
+          path: vaky
+          persist-credentials: false
+
+      - name: Verificar Docker y Docker Compose
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Preparar directorio de evidencias
+        run: mkdir -p test-results/deployment
+
+      - name: Construir imágenes de CampoClaro
+        run: |
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml build
+
+      - name: Desplegar CampoClaro en entorno de pruebas
+        run: |
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml up -d --no-build
+
+      - name: Verificar disponibilidad del backend
+        run: |
+          curl --fail --silent --show-error \
+            --retry 30 --retry-delay 5 \
+            --retry-all-errors --max-time 10 \
+            http://127.0.0.1:8002/api/health \
+            | tee test-results/deployment/backend-health.json
+
+      - name: Verificar disponibilidad del frontend
+        run: |
+          curl --fail --silent --show-error \
+            --retry 30 --retry-delay 5 \
+            --retry-all-errors --max-time 60 \
+            http://localhost:3001/ \
+            --output /dev/null \
+            --write-out "Estado HTTP del frontend: %{http_code}\n" \
+            | tee test-results/deployment/frontend-health.txt
+
+      - name: Restablecer base de datos de pruebas
+        run: |
+          docker exec -w /app campoclaro-qa-backend \
+            python /app/reset-test-db.py \
+            | tee test-results/deployment/database-reset.txt
+
+      - name: Verificar registros del entorno desplegado
+        run: |
+          curl --fail --silent --show-error \
+            http://127.0.0.1:8002/api/cows \
+            --output test-results/deployment/registros.json
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          archivo = Path("test-results/deployment/registros.json")
+          registros = json.loads(archivo.read_text(encoding="utf-8"))
+
+          if not isinstance(registros, list) or len(registros) != 6:
+              raise RuntimeError(
+                  "El entorno no contiene los seis registros esperados."
+              )
+
+          resultado = f"Registros disponibles: {len(registros)}"
+
+          print(resultado)
+
+          Path(
+              "test-results/deployment/database-verification.txt"
+          ).write_text(resultado + "\n", encoding="utf-8")
+          PY
+
+      - name: Generar resumen del despliegue
+        run: |
+          {
+            echo "Despliegue automático de CampoClaro"
+            echo "Estado: exitoso"
+            echo "Entorno: pruebas temporal"
+            echo "Rama: ${{ github.event.workflow_run.head_branch }}"
+            echo "Commit QA: ${{ github.event.workflow_run.head_sha }}"
+            echo "Commit CampoClaro: 7f4f3cc68c7ba67f037f797fd5fd1d28ae2a6669"
+            echo "Ejecución CI: ${{ github.event.workflow_run.id }}"
+            echo "Backend: disponible"
+            echo "Frontend: disponible"
+            echo "Base de datos: 6 registros verificados"
+            echo "Fecha UTC: $(date -u '+%Y-%m-%d %H:%M:%S')"
+          } | tee test-results/deployment/resumen-despliegue.txt
+
+      - name: Registrar estado y logs del despliegue
+        if: always()
+        run: |
+          mkdir -p test-results/deployment
+
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml ps \
+            | tee test-results/deployment/contenedores.txt
+
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml logs --no-color \
+            > test-results/deployment/docker-compose.log
+
+      - name: Almacenar evidencias del despliegue
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: resultados-despliegue-campoclaro
+          path: QA-QualityWorkers/test-results/deployment/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Finalizar entorno temporal desplegado
+        if: always()
+        run: |
+          docker compose -p campoclaro-qa \
+            -f docker-compose.test.yml down --volumes
